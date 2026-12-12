@@ -20,6 +20,7 @@ import { Link } from '@tanstack/react-router'
 import { Fragment, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { HtmlContent } from '@/components/html-content'
 import { useStatus } from '@/hooks/use-status'
 import { useSystemConfig } from '@/hooks/use-system-config'
 import { cn } from '@/lib/utils'
@@ -231,9 +232,10 @@ export function Footer(props: FooterProps) {
         )}
       >
         <div className='mx-auto flex w-full max-w-[80rem] flex-col items-center justify-between gap-4 px-4 py-5 sm:px-6 lg:flex-row lg:px-8'>
-          <div
+          <HtmlContent
+            variant='embedded'
+            content={footerHtml}
             className='custom-footer text-muted-foreground min-w-0 text-center text-sm lg:text-left'
-            dangerouslySetInnerHTML={{ __html: footerHtml }}
           />
           <div className='border-border/60 text-muted-foreground flex w-full flex-wrap items-center justify-center gap-x-3 gap-y-1 border-t pt-4 text-xs lg:w-auto lg:justify-end lg:border-t-0 lg:border-l lg:pt-0 lg:pl-6'>
             <LegalLinks />
