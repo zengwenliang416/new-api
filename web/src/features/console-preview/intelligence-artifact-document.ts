@@ -184,7 +184,7 @@ export function createProbeArtifactDocument(html: string): string | null {
     ALLOW_ARIA_ATTR: false,
     RETURN_DOM_FRAGMENT: true,
   })
-  const svg = fragment.querySelector('svg')
+  const svg = fragment?.querySelector('svg')
   if (!svg) return null
   for (const element of [svg, ...svg.querySelectorAll('*')]) {
     if (
