@@ -123,6 +123,7 @@ export interface ChannelSettings {
   system_prompt_override?: boolean
   http_protocol?: 'auto' | 'http1' | string
   http2_connection_shards?: number
+  no_charge_empty_failure?: boolean
 }
 
 export interface ChannelOtherSettings {

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net"
 	"net/smtp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,38 +14,45 @@ import (
 
 const smtpSessionTimeout = 30 * time.Second
 
-func generateMessageID() (string, error) {
-	split := strings.Split(SMTPFrom, "@")
-	if len(split) < 2 {
+// A delivery must use the same server, TLS policy and credentials throughout,
+// even if the administrator edits the mail settings during the handshake.
+type smtpSettings struct {
+	server             string
+	port               int
+	from               string
+	username           string
+	password           string
+	implicitTLS        bool
+	startTLS           bool
+	insecureSkipVerify bool
+	forceLogin         bool
+}
+
+func smtpSettingsSnapshot() smtpSettings {
+	OptionMapRWMutex.RLock()
+	defer OptionMapRWMutex.RUnlock()
+	return smtpSettings{
+		server:             SMTPServer,
+		port:               SMTPPort,
+		from:               SMTPFrom,
+		username:           SMTPAccount,
+		password:           SMTPToken,
+		implicitTLS:        SMTPSSLEnabled || (SMTPPort == 465 && !SMTPStartTLSEnabled),
+		startTLS:           SMTPStartTLSEnabled,
+		insecureSkipVerify: SMTPInsecureSkipVerify,
+		forceLogin:         SMTPForceAuthLogin,
+	}
+}
+
+func generateMessageID(from string) (string, error) {
+	_, domain, ok := strings.Cut(from, "@")
+	if !ok {
 		return "", fmt.Errorf("invalid SMTP account")
 	}
-	domain := strings.Split(SMTPFrom, "@")[1]
 	return fmt.Sprintf("<%d.%s@%s>", time.Now().UnixNano(), GetRandomString(12), domain), nil
 }
 
-func shouldUseSMTPLoginAuth() bool {
-	if SMTPForceAuthLogin {
-		return true
-	}
-	return isOutlookServer(SMTPAccount) || slices.Contains(EmailLoginAuthServerList, SMTPServer)
-}
-
-func getSMTPAuth() smtp.Auth {
-	return AutoSMTPAuth(SMTPAccount, SMTPToken)
-}
-
-func shouldAuthenticateSMTP() bool {
-	return SMTPAccount != "" && SMTPToken != ""
-}
-
-func smtpTLSConfig() *tls.Config {
-	return &tls.Config{
-		ServerName:         SMTPServer,
-		InsecureSkipVerify: SMTPInsecureSkipVerify, // #nosec G402 -- admin-controlled SMTP compatibility option.
-	}
-}
-
-func newSMTPClient(ctx context.Context, addr string) (*smtp.Client, func(), error) {
+func (s smtpSettings) newClient(ctx context.Context, addr string) (*smtp.Client, func(), error) {
 	deadline := time.Now().Add(smtpSessionTimeout)
 	if contextDeadline, ok := ctx.Deadline(); ok && contextDeadline.Before(deadline) {
 		deadline = contextDeadline
@@ -73,25 +79,26 @@ func newSMTPClient(ctx context.Context, addr string) (*smtp.Client, func(), erro
 		return nil, nil, err
 	}
 	conn := rawConn
-	implicitTLS := SMTPSSLEnabled || (SMTPPort == 465 && !SMTPStartTLSEnabled)
-	if implicitTLS {
-		tlsConn := tls.Client(rawConn, smtpTLSConfig())
+	config := &tls.Config{
+		ServerName:         s.server,
+		InsecureSkipVerify: s.insecureSkipVerify, // #nosec G402 -- admin-controlled SMTP compatibility option.
+	}
+	if s.implicitTLS {
+		tlsConn := tls.Client(rawConn, config)
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			return nil, nil, err
 		}
 		conn = tlsConn
 	}
-	client, err := smtp.NewClient(conn, SMTPServer)
+	client, err := smtp.NewClient(conn, s.server)
 	if err != nil {
 		return nil, nil, err
 	}
-
-	if SMTPStartTLSEnabled && !implicitTLS {
-		startTLSSupported, _ := client.Extension("STARTTLS")
-		if !startTLSSupported {
+	if s.startTLS && !s.implicitTLS {
+		if supported, _ := client.Extension("STARTTLS"); !supported {
 			return nil, nil, fmt.Errorf("SMTP server does not support STARTTLS")
 		}
-		if err := client.StartTLS(smtpTLSConfig()); err != nil {
+		if err := client.StartTLS(config); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -121,24 +128,26 @@ func SendEmailContext(ctx context.Context, subject string, receiver string, cont
 	provider := OptionMap["EmailProvider"]
 	resendKey := OptionMap["ResendApiKey"]
 	resendFrom := OptionMap["ResendFrom"]
+	systemName := SystemName
 	OptionMapRWMutex.RUnlock()
 	// One selector controls delivery. Never fall back to a second provider:
 	// a failed response does not prove that the first provider did not send.
 	switch provider {
 	case "resend":
-		return sendResendEmail(ctx, resendKey, resendFrom, subject, receiver, content)
+		return sendResendEmail(ctx, resendKey, resendFrom, systemName, subject, receiver, content)
 	case "", "smtp": // Preserve existing installations without a selector.
 	default:
 		return NewMessage("Email sending method must be SMTP or Resend")
 	}
-	if SMTPFrom == "" { // for compatibility
-		SMTPFrom = SMTPAccount
+	settings := smtpSettingsSnapshot()
+	if settings.from == "" { // for compatibility
+		settings.from = settings.username
 	}
-	id, err2 := generateMessageID()
-	if err2 != nil {
-		return err2
+	id, err := generateMessageID(settings.from)
+	if err != nil {
+		return err
 	}
-	if SMTPServer == "" && SMTPAccount == "" {
+	if settings.server == "" && settings.username == "" {
 		return NewMessage("SMTP server is not configured")
 	}
 	encodedSubject := fmt.Sprintf("=?UTF-8?B?%s?=", base64.StdEncoding.EncodeToString([]byte(subject)))
@@ -148,24 +157,22 @@ func SendEmailContext(ctx context.Context, subject string, receiver string, cont
 		"Date: %s\r\n"+
 		"Message-ID: %s\r\n"+ // 添加 Message-ID 头
 		"Content-Type: text/html; charset=UTF-8\r\n\r\n%s\r\n",
-		receiver, SystemName, SMTPFrom, encodedSubject, time.Now().Format(time.RFC1123Z), id, content))
-	auth := getSMTPAuth()
-	addr := net.JoinHostPort(SMTPServer, strconv.Itoa(SMTPPort))
-	to := strings.Split(receiver, ";")
-	client, cleanup, err := newSMTPClient(ctx, addr)
+		receiver, systemName, settings.from, encodedSubject, time.Now().Format(time.RFC1123Z), id, content))
+	addr := net.JoinHostPort(settings.server, strconv.Itoa(settings.port))
+	client, cleanup, err := settings.newClient(ctx, addr)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
-	if shouldAuthenticateSMTP() {
-		if err = client.Auth(auth); err != nil {
+	if settings.username != "" && settings.password != "" {
+		if err = client.Auth(&smtpAutoAuth{smtpSettings: settings}); err != nil {
 			return err
 		}
 	}
-	if err = client.Mail(SMTPFrom); err != nil {
+	if err = client.Mail(settings.from); err != nil {
 		return err
 	}
-	for _, receiver := range to {
+	for receiver := range strings.SplitSeq(receiver, ";") {
 		if err = client.Rcpt(receiver); err != nil {
 			return err
 		}
